@@ -1,144 +1,89 @@
-# MC Exam Marking (v2.1)
+# CWCC-MC
 
-Python-only web app that marks **CWCCC-style** multiple-choice answer sheets (A–D bubbles). Question count follows the marking scheme you paste (Q1…N, up to **100** — 4 columns of 25). No LLM.
+CWCC-MC is a Python web application for marking CWCCC-style multiple-choice answer sheets. It accepts a scanned PDF and a marking scheme, reads A–D bubbles from each page, and produces marked previews, annotated PDFs, analysis files, and a ZIP bundle. The application does not use an LLM.
 
+## Main features
 
-**v2.1.0:** PDF pages are rasterized one-at-a-time (lower peak RAM on free hosts like Render 512MB). If a job vanishes mid-run the UI tells you the host likely restarted — retry or split the PDF.
+- Upload a multi-page PDF answer sheet through a browser UI.
+- Accept marking schemes as JSON, line-based entries such as `1:A` or `Q7 C`, or compact pairs such as `1A 2C`.
+- Support up to 100 questions on the supported four-column sheet layout.
+- Detect page orientation, skew, shift, scale, and mild perspective changes using printed sheet landmarks.
+- Classify answers as correct, wrong, blank, or ambiguous. Ambiguous answers receive no credit.
+- Show per-page scores, alignment information, warnings, checks, and image previews.
+- Download annotated page PDFs, a combined PDF, and CSV/JSON analysis files in a ZIP archive.
+- Expose a health endpoint and optional HTTP Basic password protection.
 
-Upload a scanned PDF + marking scheme → get annotated PDFs (red box on correct answer, OK/X/AMB, score banner) and machine-readable analysis CSVs/JSON in a zip.
+## Technology stack
 
-## Requirements
+- Python 3.10 or newer
+- FastAPI and Uvicorn
+- Jinja2 for the HTML template
+- Pillow and NumPy for image processing
+- pypdf for PDF assembly
+- `poppler-utils` (`pdftoppm` and `pdfinfo`) for PDF rasterization and page counting
+- A small browser UI implemented with HTML, CSS, and JavaScript
 
-- Python 3.10+
-- [poppler-utils](https://poppler.freedesktop.org/) (`pdftoppm`) for PDF → PNG
-- CWCCC OMR sheet, rendered at **150 dpi** (pages are aligned via printed landmarks)
-- numpy
+## Run locally
+
+Install the system dependency first on Debian or Ubuntu:
 
 ```bash
-# Debian/Ubuntu
 sudo apt-get install -y poppler-utils
 ```
 
-## Setup & run (local)
+Create a virtual environment and install the Python dependencies:
 
 ```bash
-cd mc-marking-webapp
 python3 -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
+source .venv/bin/activate
 pip install -U pip
 pip install -r requirements.txt
+```
 
-# optional shared password when sharing with colleagues
-export MARKING_APP_PASSWORD='choose-a-password'
+Start the application:
 
+```bash
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-Or: `./run.sh`
+Open `http://127.0.0.1:8000` in a browser. The upload form expects a scanned PDF of the supported CWCCC-style sheet and a marking scheme. The sheet is designed for input rendered at 150 dpi.
 
-Open http://127.0.0.1:8000
-
-- Username for Basic Auth (if password set): any / recommended `mark`
-- Password: value of `MARKING_APP_PASSWORD`
-
-## Deploy notes
-
-This is a **long-running FastAPI + Pillow + poppler** app (CPU, temp files, PDF conversion). It is **not** a static site and **will not run on Vercel** (no lasting Python process / no `pdftoppm`).
-
-Good options after pushing to GitHub:
-
-| Host | Notes |
-|------|--------|
-| Railway / Render / Fly.io | Native Python web service; install `poppler-utils` in build |
-| Google Cloud Run / Cloudflare Containers | Container with Dockerfile (add `poppler-utils`) |
-| School VPS / PC + Cloudflare Tunnel | Run uvicorn locally, expose with `cloudflared` |
-
-Suggested start command:
+The repository also contains `run.sh`, which creates `.venv` when needed, installs `requirements.txt`, sets the default job directory, and starts Uvicorn with reload enabled. Because the checked-in file is not executable, run it as follows:
 
 ```bash
-uvicorn app.main:app --host 0.0.0.0 --port $PORT
+bash run.sh
 ```
 
-Set env `MARKING_APP_PASSWORD` in the host dashboard.
+To require a shared password, set the environment variable before starting the server:
 
-### Minimal Dockerfile (optional)
-
-```dockerfile
-FROM python:3.12-slim
-RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils \
-    && rm -rf /var/lib/apt/lists/*
-WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-COPY . .
-ENV PORT=8000
-CMD uvicorn app.main:app --host 0.0.0.0 --port ${PORT}
+```bash
+export MARKING_APP_PASSWORD='choose-a-password'
+uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-## Marking scheme formats
+The Dockerfile installs `poppler-utils`, installs the Python requirements, and starts Uvicorn on port 8000 by default. The container command uses the `PORT` environment variable when it is set.
 
-- JSON: `{"1":"A","2":"C",...}`
-- Lines: `1:A` / `1 = C` / `Q7 C`
-- Compact: `1A 2C 3C ...`
+## HTTP endpoints
 
-A sample classroom key (40 Q) is prefilled in the UI — shorten or extend it; score total = number of entries in the scheme.
+- `GET /` — upload and results UI
+- `POST /api/mark` — upload a PDF and marking scheme and queue a job
+- `GET /api/jobs/{job_id}` — read job status and scores
+- `GET /api/jobs/{job_id}/preview/{page}` — retrieve a marked page preview
+- `GET /api/jobs/{job_id}/download` — download the result ZIP
+- `GET /health` — health check
 
-## API
+## Current limitations
 
-| Method | Path | Purpose |
-|--------|------|---------|
-| GET | `/` | Upload UI |
-| POST | `/api/jobs` | Upload PDF + scheme → start job |
-| GET | `/api/jobs/{id}` | Job status / scores |
-| GET | `/api/jobs/{id}/download` | Zip of annotated PDFs + analysis |
-| GET | `/health` | Health check |
+The reader is calibrated for the supported CWCCC-style A–D sheet and its printed geometry. It is not a general-purpose OMR reader. Marking schemes must contain contiguous questions starting at Q1, with answers A–D, and the layout supports at most Q100.
 
+PDF uploads are limited to 80 MB. Processing runs in a background thread inside the web process. Job status is kept in memory and also written to the job directory, so an in-progress job can be lost if the process or host restarts. The UI reports a 45-minute polling timeout.
 
-## How bubbles are located (v2.0 — landmark alignment)
+The repository includes `scripts/smoke_test.py`, but it expects a classroom sample PDF at one of several hard-coded paths. A sample file is not included in this repository, so the test cannot be assumed to run on a fresh checkout without providing that input.
 
-v1.x used fixed pixel coordinates tuned on one scan, so a few pixels of shift, skew or a
-different scanner made boxes land on the printed letters instead of the bubbles.
-v2.0 locates every page from the sheet's own printed landmarks:
+## Security and data handling
 
-1. **Orientation** — landscape renders are turned portrait; if the answer frame is found in
-   the top half the page is treated as upside down and rotated 180°.
-2. **Skew** — the pink sheet print (frame lines, bubble outlines) is isolated by colour and the
-   rotation that makes those lines most axis-aligned is found (±5°, 0.05° steps).
-3. **Frame landmarks** — the answer-area frame (outer box + 3 column dividers) is located; each
-   of its 4 edges is then re-measured in ~30 strips on the original image and fitted as a
-   straight line, and the 4 corners are their intersections.
-4. **Homography** — a perspective transform maps the reference sheet's frame corners
-   (`REF_FRAME` in `engine/geometry.json`) to this page's corners. All 400 reference bubble
-   boxes (`BUBBLES`) are pushed through it, so shift / scale / rotation / mild keystone are absorbed.
-5. **Local snap** — each question row is nudged (≤4 px) to centre on the printed bubble
-   outlines, smoothed per 5-row block so a fully-shaded row still follows its neighbours.
-6. If landmarks can't be found the page falls back to fixed coordinates and is flagged
-   (`Alignment = fallback-fixed`, orange warning strip on the page) — check those by eye.
+Set `MARKING_APP_PASSWORD` before exposing the service beyond a trusted local network. The application uses one shared HTTP Basic password and does not provide user accounts or roles. Put a production deployment behind HTTPS and a suitable reverse proxy.
 
-`BUBBLES` were recalibrated from 29 real scans (2 print batches) as the median snapped position.
+Uploaded PDFs, intermediate page images, scores, previews, and result archives are stored under `data/jobs` by default, or under the directory named by `MARKING_DATA_DIR`. The application has no built-in retention or cleanup workflow. These files may contain student work and should be protected, retained only as needed, and excluded from version control. The repository currently has no `.gitignore`; add appropriate ignore rules before creating job data in a working copy.
 
-## Reading marks
-
-Ink = pixels darker than 200/255 that are **not** the pink sheet print, as a fraction of the box.
-Blank bubbles read ~0–0.06; pencil fills 0.10–0.75.
-
-- nothing ≥ `MARK_MIN_DARK` (0.09) → **blank**
-- a second bubble ≥ 0.09 and ≥ 60 % of the strongest → **ambiguous** (no credit, orange **AMB**)
-- otherwise the strongest bubble is the answer. A weaker residual mark (≥0.05, e.g. an
-  erasure) or a light fill (<0.15) is still scored but listed in **Checks** and marked `?` on the page.
-
-Cross-outs are not recognised as shapes: a slashed-out filled bubble next to a real answer reads as ambiguous.
-
-`python3 scripts/smoke_test.py` checks the classroom sample, double-mark/blank cases, and
-rotation ±1.5–2.5°, shift, 0.96 scale and upside-down robustness.
-
-## Layout
-
-```
-mc-marking-webapp/
-  app/           # FastAPI + Jinja UI
-  engine/        # OMR geometry, read, annotate, analyze
-  scripts/       # smoke_test.py
-  requirements.txt
-  run.sh
-```
+`run.sh` starts Uvicorn with `--reload`, which is intended for development rather than an exposed production service. Review resource limits and storage cleanup before processing sensitive or large batches.
